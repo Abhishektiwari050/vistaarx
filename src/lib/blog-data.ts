@@ -20,6 +20,433 @@ export interface BlogPost {
 
 export const BLOG_POSTS: BlogPost[] = [
   {
+    slug: "kubernetes-gateway-api-inference-extension-llm-d-kv-cache-routing",
+    title:
+      "KV-Cache-Aware Routing on Kubernetes: Gateway API Inference Extension, llm-d Endpoint Picker, and KEDA Queue-Depth Autoscaling for Production vLLM",
+    subtitle:
+      "Why standard Kubernetes round-robin Services and GPU-utilization HPAs shatter prefix-cache locality and cause tail-latency meltdowns—and how platform architects deploy InferencePool, Envoy ext-proc, ZMQ KV-event indexing, and KEDA SLO scaling in private VPCs.",
+    excerpt:
+      "Enterprise platform teams scaling self-hosted vLLM replicas behind standard Kubernetes Ingress and CPU/GPU-utilization HPAs hit an immediate scaling wall: round-robin load balancing fragments Automatic Prefix Caching across N pods, dropping cache hit rates toward 1/N and triggering redundant multi-second prefills, while continuous batching blinds traditional autoscalers to real queue saturation. A deep production architecture teardown of Kubernetes Gateway API Inference Extension (GIE): grouping GPU pods with InferencePool and InferenceObjective CRDs, streaming vLLM --kv-events-config ZMQ block lifecycle updates into the llm-d Endpoint Picker (EPP) via Envoy ext-proc, balancing prefix-cache-scorer locality against queue-scorer and kv-cache-utilization-scorer weights, driving proactive scale-out with KEDA on vllm:num_requests_waiting and KV pressure, and how VISTAR delivers multi-replica sovereign inference planes.",
+    date: "2026-12-05",
+    readTime: "18 min read",
+    author: {
+      name: "Principal Sovereign Infrastructure Architect",
+      role: "VISTAR Sovereign Cloud Cell",
+      avatar: "/icon.svg",
+    },
+    category: "Sovereign Cloud",
+    keywords: [
+      "gateway api inference extension vllm",
+      "llm-d endpoint picker kv cache routing",
+      "kubernetes inferencepool envoy ext-proc",
+      "prefix cache aware routing vllm zmq",
+      "keda autoscaling vllm num_requests_waiting",
+      "multi replica vllm prefix cache hit rate",
+      "sovereign kubernetes gpu inference routing",
+      "vllm kv_cache_usage_perc autoscaling",
+      "hire sovereign ai kubernetes engineers",
+    ],
+    directAnswer:
+      "Enterprise Kubernetes GPU clusters eliminate round-robin prefix-cache misses and autoscaling lag using the Gateway API Inference Extension (InferencePool), llm-d Endpoint Picker over Envoy ext-proc, real-time vLLM ZeroMQ KV-cache event indexing, and KEDA queue-depth autoscaling, slashing multi-turn TTFT while preventing multi-tenant GPU saturation across private VPCs.",
+    keyTakeaways: [
+      "The Multi-Replica Prefix-Cache Collapse: Standard Kubernetes Services and round-robin Ingress controllers spray multi-turn agent requests randomly across N vLLM replicas, cutting Automatic Prefix Caching hit rates toward 1/N and forcing expensive redundant prompt prefills.",
+      "Gateway API Inference Extension (GIE): InferencePool and InferenceObjective CRDs extend Kubernetes Gateways (Envoy Gateway, kgateway, Istio) with model-aware routing, request criticality shedding, and Envoy External Processing (ext-proc) hooks.",
+      "Real-Time ZMQ KV-Cache Indexing (llm-d EPP): Enabling --kv-events-config on vLLM streams BlockStored, BlockRemoved, and AllBlocksCleared events over ZeroMQ into the Endpoint Picker's global block index, steering requests to cache-warm pods via x-gateway-destination-endpoint.",
+      "Composite Locality + Load Scoring: Pure sticky prefix routing overloads hot replicas; production EPP scheduling profiles balance prefix-cache-scorer against queue-scorer and kv-cache-utilization-scorer so cache affinity never induces head-of-line queuing.",
+      "Queue-Depth & KV-Pressure Autoscaling (KEDA): Replacing lagging GPU-utilization HPAs with KEDA ScaledObjects bound to vllm:num_requests_waiting and vllm:kv_cache_usage_perc scales GPU pools ahead of p99 TTFT collapse—delivered by VISTAR in 2-to-6 week sovereign cloud sprints.",
+    ],
+    content: `## The Multi-Replica Scaling Wall: Why Round-Robin Routing & GPU HPAs Break vLLM
+
+Single-node \`vLLM\` benchmarks look deceptively fast. On a dedicated 8x H100 node running Automatic Prefix Caching (APC), multi-turn autonomous agents sharing a 16,000-token system prompt, MCP tool catalog, and repository context achieve **>90% prefix-cache hit rates** and sub-250ms **Time-to-First-Token (TTFT)**.
+
+The collapse happens the moment platform teams scale out horizontally behind a standard Kubernetes \`Service\` or Layer-7 Ingress controller (\`NGINX\`, \`ALB\`, or plain \`Envoy\` round-robin):
+
+1. **Prefix-Cache Fragmentation ($1/N$ Hit-Rate Decay):** A standard L7 proxy treats \`POST /v1/chat/completions\` as stateless HTTP. Turn 1 of an agent trajectory lands on \`vllm-pod-0\`; Turn 2 lands on \`vllm-pod-3\`; Turn 3 lands on \`vllm-pod-7\`. Across $N=8$ replicas, each turn suffers an **87.5% chance of landing on a cold KV cache**, forcing the cluster to re-compute tens of thousands of identical prompt tokens over and over.
+2. **Naive Sticky Sessions Fail on Shared Prefixes & Hot Spots:** Hashing on \`session_id\` or client IP breaks down completely when 50 different users share the same 14k-token corporate RAG prefix or MCP schema—or when one heavy coding-agent session saturates a single replica's HBM while peer pods sit idle.
+3. **Traditional HPA Blindness Under Continuous Batching:** Standard Kubernetes Horizontal Pod Autoscalers rely on CPU, memory, or raw \`DCGM_FI_DEV_GPU_UTIL\`. Because vLLM's continuous batching loop keeps GPU compute utilization pegged near **95–100%** even at low healthy concurrency—and drops suddenly only when KV memory blocks are exhausted—a GPU-utilization HPA either scales up permanently on healthy traffic or scales out far too late after \`vllm:num_requests_waiting\` has already spiked \`p99\` TTFT past 5 seconds.
+
+\`\`\`
+LEGACY BLIND KUBERNETES ROUTING VS. GIE + llm-d + KEDA ARCHITECTURE:
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│ LEGACY ROUND-ROBIN INGRESS + GPU-UTIL HPA (PREFIX-CACHE COLLAPSE)                      │
+│                                                                                        │
+│  [Agent Turn 2 (18k Prefix)] ──► [Standard L7 Proxy (Round-Robin)]                     │
+│                                    ├──► Pod 0 (Holds 18k KV Prefix - IDLE)             │
+│                                    └──► Pod 3 (Cold KV Cache -> Recomputes 18k Tokens!) │
+│  [DCGM GPU Util HPA] ──► Sees 98% GPU util on Pod 0 & 3 -> Oscillates / Scales Late    │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+
+VS. GATEWAY API INFERENCE EXTENSION + llm-d EPP + ZMQ + KEDA:
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│ KUBERNETES GATEWAY (Envoy Gateway / kgateway / Istio)                                  │
+│    │                                                                                   │
+│    ▼  (Envoy ext-proc: inspect model, prompt prefix, criticality)                      │
+│  [llm-d Endpoint Picker (EPP)] ◄── ZMQ Block Events (BlockStored / BlockRemoved)       │
+│    │   • Filter: Healthy + Model/LoRA Ready + Sheddable Admission Check                │
+│    │   • Score:  prefix-cache-scorer (3x) + queue-scorer (2x) + kv-util-scorer (2x)    │
+│    │   • Pick:   Sets x-gateway-destination-endpoint: 10.24.8.14:8000                  │
+│    ▼                                                                                   │
+│  [InferencePool: vLLM Replicas (--kv-events-config ZMQ)]                               │
+│    ▲                                                                                   │
+│    └── [KEDA ScaledObject] ◄── Scrapes vllm:num_requests_waiting & kv_cache_usage_perc │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+\`\`\`
+
+Fixing multi-replica LLM serving on Kubernetes requires replacing blind L7 proxies and lagging resource HPAs with three tightly coupled open standards: the **Kubernetes Gateway API Inference Extension (GIE)**, the **\`llm-d\` Endpoint Picker (EPP)** fed by real-time **ZeroMQ KV-cache events**, and **KEDA queue-depth + KV-pressure autoscaling**.
+
+---
+
+## Layer 1: Gateway API Inference Extension (\`InferencePool\`, \`InferenceObjective\`, and Envoy \`ext-proc\`)
+
+The **Kubernetes Gateway API Inference Extension (GIE)**—an official Kubernetes SIG Network subproject—extends \`Gateway\` and \`HTTPRoute\` primitives to treat generative AI inference pools as stateful, model-aware backends rather than interchangeable stateless web servers.
+
+### Core CRDs & Control-Plane Contracts
+* **\`InferencePool\`:** Defines a logical pool of model-serving pods (e.g., \`llama-3-70b-fp8\` replicas on H100/H200 nodes), their target port, pod selector labels, and a reference to the **Endpoint Picker (\`EPP\`)** extension service that selects destinations per request.
+* **\`InferenceObjective\` (and \`InferenceModel\`):** Decouples the logical model name requested by client applications (such as \`enterprise-coding-agent\`) from the physical base weights or LoRA adapters hosted inside the \`InferencePool\`. It also declares **request criticality** (\`Critical\`, \`Standard\`, \`Sheddable\`) and weighted traffic splits for zero-downtime canary adapter rollouts.
+
+### How Envoy \`ext-proc\` Intercepts Without Buffering Streams
+Instead of forcing the data-plane proxy to embed Python tokenizers or custom ML heuristics inside Envoy C++ filters, GIE leverages **Envoy's External Processing (\`ext-proc\`) gRPC filter**:
+1. An OpenAI-compatible \`POST /v1/chat/completions\` request arrives at the Kubernetes Gateway (\`Envoy Gateway\`, \`kgateway\`, or \`Istio\`).
+2. Envoy forwards request headers and the JSON prompt payload over gRPC to the **\`llm-d\` Endpoint Picker (EPP)** sidecar/service.
+3. The EPP parses the target model, evaluates candidate pods in the \`InferencePool\`, and returns the **\`x-gateway-destination-endpoint\`** response header pointing directly to the winning pod IP/port.
+4. Envoy's \`ORIGINAL_DST\` cluster routes the connection—and streams SSE response tokens directly from the selected vLLM pod back to the client—without adding proxy-side token buffering.
+
+---
+
+## Layer 2: Precise KV-Cache-Aware Routing via \`llm-d\` EPP & ZeroMQ Block Events
+
+Knowing *which* pod holds a matching prompt prefix is the difference between a 180ms TTFT and a 2,400ms prefill stall. Early routers relied solely on **approximate prefix hashing**—guessing which pod held a prefix based on past routing decisions.
+
+That heuristic breaks the moment a pod's LRU cache evicts blocks under memory pressure, a LoRA swap clears cache pages, or an autoscaler adds fresh cold replicas.
+
+### Event-Driven Global Block Indexing (\`--kv-events-config\`)
+Production **\`llm-d\`** deployments replace guesswork with **Precise Prefix-Cache Aware Routing**:
+* **Real-Time vLLM ZMQ Telemetry:** Every \`vLLM\` replica launches with \`--enable-prefix-caching\` and \`--kv-events-config\`, publishing asynchronous **ZeroMQ (\`ZMQ\`)** lifecycle events whenever PagedAttention mutates GPU HBM:
+  * \`BlockStored\`: Emits the chained parent block hash, token chunk hash, and LoRA ID as new prefix blocks commit to HBM.
+  * \`BlockRemoved\`: Notifies the global index immediately when LRU pressure evicts blocks.
+  * \`AllBlocksCleared\`: Resets pod state cleanly on cache invalidation or restart.
+* **The EPP Global KV Indexer:** The \`llm-d\` router subscribes to ZMQ streams across the entire \`InferencePool\`, tokenizing incoming prompts and walking the chained block-hash prefix to calculate exact overlap ratios across every candidate replica in sub-millisecond time.
+
+### Why Pure Cache Affinity Fails: Composite Filter → Score → Pick
+Routing *exclusively* to the pod with the highest prefix-cache match creates an immediate pathology: **hot-spot stampedes**. If 80 concurrent agent turns share the same system prompt and all land on \`vllm-pod-0\`, \`pod-0\`'s waiting queue explodes and its KV cache saturates, starving every request on that node while \`pod-1..7\` sit underutilized.
+
+To prevent locality from causing head-of-line blocking, the \`llm-d\` EPP executes a **Filter → Score → Shed → Pick** pipeline configured via \`EndpointPickerConfig\`:
+1. **Filter & Criticality Shedding:** Drops unhealthy pods or replicas lacking the requested LoRA adapter. If every pod exceeds saturation thresholds, requests marked \`Sheddable\` (e.g., offline batch evals or background summarization) receive an immediate \`429\` so \`Critical\` interactive user agent turns preserve their TTFT SLA.
+2. **Composite Scoring Plugins:**
+   * **\`prefix-cache-scorer\`:** Rewards pods holding the deepest exact KV-block overlap for the prompt prefix.
+   * **\`queue-scorer\`:** Penalizes pods with growing \`vllm:num_requests_waiting\` queues.
+   * **\`kv-cache-utilization-scorer\`:** Penalizes pods approaching high HBM KV-block occupancy (\`vllm:kv_cache_usage_perc\`), naturally spilling excess traffic to cooler replicas that will warm up asynchronously.
+
+---
+
+## Layer 3: Proactive SLO Autoscaling with KEDA
+
+Even optimal routing cannot save a cluster whose aggregate KV memory or queue depth exceeds total GPU capacity. Replacing standard Kubernetes HPAs with **KEDA (Kubernetes Event-driven Autoscaling)** bridges the observability gap between HTTP ingress and GPU scheduler queues.
+
+### Why \`vllm:num_requests_waiting\` + \`vllm:kv_cache_usage_perc\` Beat GPU Utilization
+| Scaling Signal | Behavior Under Continuous Batching | Production Verdict |
+| :--- | :--- | :--- |
+| **CPU / Host RAM HPA** | Flat (~15–25%) regardless of GPU queue saturation | **Broken** — misses GPU overload completely |
+| **DCGM GPU Utilization HPA** | Spikes to 95–100% with just 2–4 concurrent streams | **Noisy** — triggers false scale-outs or masks hidden queue buildup |
+| **\`vllm:num_requests_waiting\`** | Stays \`0\` when GPUs keep pace; rises immediately when batch slots saturate | **Primary Scale-Out Trigger** — tracks true scheduling backlog |
+| **\`vllm:kv_cache_usage_perc\`** | Tracks exact fraction (\`0.0–1.0\`) of GPU HBM KV blocks consumed | **Memory-Headroom Guard** — scales before KV preemption/eviction storms |
+
+By pairing a **scale-out threshold** (e.g., \`avg(vllm:num_requests_waiting) > 3\` or \`max(vllm:kv_cache_usage_perc) > 0.78\`) with a conservative **stabilization window** on scale-down (\`stabilizationWindowSeconds: 300\`) and \`PreStop\` graceful drain hooks, KEDA provisions new replicas before \`p99\` TTFT breaches SLO while never killing active SSE decode streams mid-generation.
+
+---
+
+## Production Reference Blueprint: Kubernetes Manifests & Composite EPP Scorer
+
+Below is a production reference specification combining the Kubernetes **GIE + \`llm-d\` + KEDA** declarative manifests and a **TypeScript Composite EPP Scoring & Criticality Admission Engine** mirroring the exact Filter → Score → Shed → Pick invariants.
+
+### 1. Kubernetes GIE \`InferencePool\`, \`EndpointPickerConfig\`, and \`KEDA ScaledObject\`
+
+\`\`\`yaml
+# k8s/inference/vllm-gie-llmd-keda.yaml
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  name: sovereign-llama70b-pool
+  namespace: ai-inference
+spec:
+  targetPorts:
+    - number: 8000
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vllm-llama70b
+  extensionRef:
+    name: llmd-epp-service
+    port:
+      number: 9002
+---
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+metadata:
+  name: sovereign-epp-config
+  namespace: ai-inference
+plugins:
+  - name: precise-prefix-cache-scorer
+    type: prefix-cache-scorer
+    parameters:
+      blockSizeTokens: 16
+      maxPrefixTokensToMatch: 32768
+  - name: queue-scorer
+    type: queue-scorer
+  - name: kv-cache-utilization-scorer
+    type: kv-cache-utilization-scorer
+schedulingProfiles:
+  - name: deterministic-agent-profile
+    plugins:
+      - pluginRef: precise-prefix-cache-scorer
+        weight: 3
+      - pluginRef: queue-scorer
+        weight: 2
+      - pluginRef: kv-cache-utilization-scorer
+        weight: 2
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: vllm-llama70b-slo-scaler
+  namespace: ai-inference
+spec:
+  scaleTargetRef:
+    name: vllm-llama70b-deployment
+  minReplicaCount: 2
+  maxReplicaCount: 16
+  pollingInterval: 10
+  cooldownPeriod: 300
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 15
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 30
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - type: Pods
+              value: 1
+              periodSeconds: 120
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://kube-prometheus-stack-prometheus.monitoring.svc:9090
+        query: avg(vllm:num_requests_waiting{namespace="ai-inference",inference_pool="sovereign-llama70b-pool"})
+        threshold: "3"
+    - type: prometheus
+      metadata:
+        serverAddress: http://kube-prometheus-stack-prometheus.monitoring.svc:9090
+        query: max(vllm:kv_cache_usage_perc{namespace="ai-inference",inference_pool="sovereign-llama70b-pool"})
+        threshold: "0.78"
+\`\`\`
+
+### 2. Composite EPP Prefix-Locality Scorer & Criticality Admission Gate (\`src/lib/routing/kv-aware-epp-scorer.ts\`)
+
+\`\`\`typescript
+// src/lib/routing/kv-aware-epp-scorer.ts
+export type RequestCriticality = "CRITICAL" | "STANDARD" | "SHEDDABLE";
+
+export interface InferenceReplicaSnapshot {
+  podId: string;
+  endpointIpPort: string;
+  healthy: boolean;
+  loadedModels: ReadonlySet<string>;
+  waitingQueueDepth: number;     // vllm:num_requests_waiting
+  kvCacheUsageRatio: number;     // vllm:kv_cache_usage_perc (0.0 - 1.0)
+  cachedBlockHashes: ReadonlySet<string>;
+}
+
+export interface IncomingInferenceRequest {
+  requestId: string;
+  targetModel: string;
+  criticality: RequestCriticality;
+  prefixBlockHashes: readonly string[]; // Chained 16-token prefix block hashes
+}
+
+export interface ScoringWeights {
+  prefixCacheWeight: number;
+  queueDepthWeight: number;
+  kvUtilizationWeight: number;
+}
+
+export interface EppRoutingDecision {
+  status: "ROUTED" | "SHED_OVERLOAD";
+  destinationHeader?: string; // x-gateway-destination-endpoint
+  selectedPodId?: string;
+  matchedPrefixRatio: number;
+  compositeScore: number;
+  reason: string;
+}
+
+const DEFAULT_WEIGHTS: ScoringWeights = {
+  prefixCacheWeight: 3,
+  queueDepthWeight: 2,
+  kvUtilizationWeight: 2,
+};
+
+/**
+ * Evaluates candidate vLLM pods using Gateway API Inference Extension semantics:
+ * 1) Filter healthy model-ready pods,
+ * 2) Shed low-criticality traffic when cluster KV/queue pressure crosses SLO ceilings,
+ * 3) Rank surviving pods by weighted prefix-cache locality vs. queue & KV headroom.
+ */
+export function selectOptimalEndpoint(
+  req: IncomingInferenceRequest,
+  replicas: readonly InferenceReplicaSnapshot[],
+  weights: ScoringWeights = DEFAULT_WEIGHTS
+): EppRoutingDecision {
+  const candidates = replicas.filter(
+    (pod) => pod.healthy && pod.loadedModels.has(req.targetModel)
+  );
+
+  if (candidates.length === 0) {
+    return {
+      status: "SHED_OVERLOAD",
+      matchedPrefixRatio: 0,
+      compositeScore: 0,
+      reason: \`No healthy replicas serving model '\${req.targetModel}'.\`,
+    };
+  }
+
+  // Admission control: protect interactive CRITICAL agent turns during saturation spikes
+  const clusterSaturated = candidates.every(
+    (pod) => pod.kvCacheUsageRatio >= 0.92 || pod.waitingQueueDepth >= 12
+  );
+  if (clusterSaturated && req.criticality === "SHEDDABLE") {
+    return {
+      status: "SHED_OVERLOAD",
+      matchedPrefixRatio: 0,
+      compositeScore: 0,
+      reason: "Shed SHEDDABLE request to preserve p99 TTFT SLA for CRITICAL traffic.",
+    };
+  }
+
+  const totalBlocks = Math.max(req.prefixBlockHashes.length, 1);
+  const weightSum =
+    weights.prefixCacheWeight + weights.queueDepthWeight + weights.kvUtilizationWeight;
+
+  let bestPod: InferenceReplicaSnapshot | null = null;
+  let bestScore = -1;
+  let bestPrefixRatio = 0;
+
+  for (const pod of candidates) {
+    // Longest contiguous prefix match from root block (mirrors ZMQ Radix/block-chain state)
+    let matchedBlocks = 0;
+    for (const blockHash of req.prefixBlockHashes) {
+      if (!pod.cachedBlockHashes.has(blockHash)) break;
+      matchedBlocks += 1;
+    }
+
+    const prefixMatchScore = matchedBlocks / totalBlocks; // 0.0 -> 1.0 (higher is better)
+    const queueHeadroomScore = 1 / (1 + pod.waitingQueueDepth * 0.25); // Decays smoothly with backlog
+    const kvHeadroomScore = Math.max(0, 1 - pod.kvCacheUsageRatio);    // Penalizes >80% HBM fullness
+
+    const compositeScore =
+      (prefixMatchScore * weights.prefixCacheWeight +
+        queueHeadroomScore * weights.queueDepthWeight +
+        kvHeadroomScore * weights.kvUtilizationWeight) /
+      weightSum;
+
+    if (compositeScore > bestScore) {
+      bestScore = compositeScore;
+      bestPod = pod;
+      bestPrefixRatio = prefixMatchScore;
+    }
+  }
+
+  if (!bestPod) {
+    return {
+      status: "SHED_OVERLOAD",
+      matchedPrefixRatio: 0,
+      compositeScore: 0,
+      reason: "Unable to score candidate replicas.",
+    };
+  }
+
+  return {
+    status: "ROUTED",
+    destinationHeader: bestPod.endpointIpPort,
+    selectedPodId: bestPod.podId,
+    matchedPrefixRatio: Number(bestPrefixRatio.toFixed(3)),
+    compositeScore: Number(bestScore.toFixed(4)),
+    reason: \`Routed via ext-proc to \${bestPod.podId} (prefix_hit=\${(bestPrefixRatio * 100).toFixed(1)}%, waiting=\${bestPod.waitingQueueDepth}, kv_util=\${(bestPod.kvCacheUsageRatio * 100).toFixed(1)}%).\`,
+  };
+}
+\`\`\`
+
+Notice two critical production properties enforced by this routing gate:
+1. **Contiguous Prefix Break:** Walking \`req.prefixBlockHashes\` breaks at the first missing block hash—matching true transformer KV dependency where suffix tokens cannot reuse KV state after a missing ancestor block.
+2. **Anti-Stampede Decay:** Even if a pod holds a 100% prefix match, if its \`waitingQueueDepth\` climbs to 12 and its \`kvCacheUsageRatio\` exceeds 90%, \`queueHeadroomScore\` and \`kvHeadroomScore\` decay automatically so \`EPP\` spills incoming requests to a lightly loaded replica instead of starving the cluster.
+
+---
+
+## Enterprise Architecture Comparison: Multi-Replica vLLM Routing & Scaling
+
+| Architectural Dimension | Standard K8s Service + GPU-Util HPA | Session-Sticky Hash Proxy | GIE + \`llm-d\` Approx Prefix Routing | GIE + \`llm-d\` ZMQ Precise KV Routing + KEDA |
+| :--- | :--- | :--- | :--- | :--- |
+| **Multi-Replica Prefix Cache Hit Rate** | **~12.5%** ($1/N$ across 8 pods) | **45–60%** (breaks on shared org prefixes) | **75–85%** (drifts on LRU evictions) | **90–96%** (live ZMQ block-state sync) |
+| **Hot-Spot & Head-of-Line Protection** | Poor under mixed prompt lengths | **Severe** (heavy sessions pin one pod) | **Good** (weighted queue/KV scorers) | **Optimal** (live KV + queue + criticality shedding) |
+| **LoRA & Canary Model Governance** | Manual Ingress path hacks | Manual header rewrites | **Native** (\`InferenceObjective\` weights) | **Native** (LoRA-aware ZMQ + GIE policy) |
+| **Autoscaling Signal Accuracy** | **Broken** (DCGM util stays ~98% flat) | Lagging HTTP latency metrics | Prometheus request-rate HPA | **Proactive** (\`num_requests_waiting\` + \`kv_cache_usage_perc\`) |
+| **Enterprise Production Fit** | Legacy single-replica PoCs only | Simple chat apps without shared RAG | Medium multi-tenant clusters | **High-concurrency autonomous agents & sovereign VPCs** |
+
+---
+
+## Strategic Next Steps: Deploying Sovereign Multi-Replica Inference Planes
+
+Scaling private LLMs on Kubernetes is no longer solved by throwing more GPUs behind a round-robin LoadBalancer. Without **prefix-cache-aware routing** and **queue-depth autoscaling**, enterprises routinely burn **40–65% of their GPU TCO** recomputing identical system prompts and tool schemas across cold replicas.
+
+At **VISTAR**, our **Sovereign Cloud Cell** designs and deploys production Kubernetes inference fabrics inside your private AWS EKS, GCP GKE, Azure AKS, or bare-metal GPU clusters—combining **Gateway API Inference Extension (\`InferencePool\`)**, **\`llm-d\` EPP with ZMQ KV-event indexing**, **KEDA SLO autoscaling**, and hardened vLLM/SGLang serving pools.
+
+### How We Partner with Enterprise Platform & AI Teams:
+
+1. **The 2-Week Kubernetes Inference & Cache-Locality Audit:**
+   - We instrument your live vLLM/SGLang fleet, measure multi-replica prefix-cache fragmentation, analyze \`vllm:num_requests_waiting\` and \`vllm:kv_cache_usage_perc\` telemetry, and simulate composite EPP scorer weights against your real agent traffic traces.
+   - We deliver a concrete TCO & latency reduction blueprint showing exact GPU consolidation and TTFT gains before touching production clusters.
+
+2. **The 6-Week Sovereign GIE + \`llm-d\` + KEDA Rollout:**
+   - We deploy Envoy Gateway / Istio with Gateway API Inference Extension CRDs, \`llm-d\` Endpoint Picker replicas subscribed to vLLM ZMQ KV-event streams, request criticality shedding, and KEDA Prometheus autoscalers with graceful stream-drain lifecycle hooks.
+   - You receive **100% clean Terraform, Helm/GitOps manifests, TypeScript gateway middleware, and observability dashboards with full IP ownership and zero SaaS lock-in**.
+
+Ready to cut redundant multi-replica prefills and deploy deterministic KV-cache-aware routing across your Kubernetes GPU fleet? [Schedule an architectural consultation with our principal engineering team](/contact) or explore our [autonomous systems and sovereign cloud solutions](/solutions).`,
+    faq: [
+      {
+        question:
+          "Why does standard Kubernetes round-robin load balancing destroy vLLM prefix caching performance?",
+        answer:
+          "vLLM's Automatic Prefix Caching stores computed Key-Value blocks in each pod's local GPU HBM. When a standard Kubernetes Service or L7 Ingress distributes consecutive turns of a multi-turn agent across N replicas using round-robin or least-connections, each turn has roughly a (N-1)/N chance of hitting a pod without the cached prefix—forcing full prompt recomputation and multiplying TTFT.",
+      },
+      {
+        question:
+          "How do Gateway API Inference Extension (GIE) and Envoy ext-proc route requests without adding proxy latency?",
+        answer:
+          "GIE defines InferencePool and InferenceObjective CRDs on top of Envoy-based Kubernetes Gateways. Using Envoy's External Processing (ext-proc) gRPC hook, the proxy sends request metadata and prompt payload to the llm-d Endpoint Picker (EPP), which returns an x-gateway-destination-endpoint header. Envoy then streams tokens directly between the client and chosen vLLM pod without buffering the response.",
+      },
+      {
+        question:
+          "What is the difference between approximate prefix routing and precise ZMQ KV-cache event routing in llm-d?",
+        answer:
+          "Approximate prefix routing infers which pod holds a prefix based on past router choices, which drifts out of sync whenever vLLM evicts cold blocks under LRU memory pressure. Precise mode enables --kv-events-config on vLLM so pods publish real-time BlockStored, BlockRemoved, and AllBlocksCleared events over ZeroMQ into the EPP's global block index.",
+      },
+      {
+        question:
+          "How does llm-d avoid overloading a single cache-warm pod during traffic spikes?",
+        answer:
+          "The Endpoint Picker evaluates a composite scheduling profile rather than pure sticky affinity. By combining prefix-cache-scorer with queue-scorer and kv-cache-utilization-scorer weights—plus InferenceObjective criticality shedding for SHEDDABLE batch jobs—EPP spills excess traffic to cooler replicas once a warm pod's queue depth or HBM occupancy rises.",
+      },
+      {
+        question:
+          "Why should KEDA scale vLLM pods on num_requests_waiting and kv_cache_usage_perc instead of GPU utilization?",
+        answer:
+          "Under continuous batching, GPU compute utilization rapidly hits 95–100% even during healthy low-latency serving, making DCGM GPU utilization an unreliable autoscaling signal. Monitoring vllm:num_requests_waiting and vllm:kv_cache_usage_perc via KEDA Prometheus triggers detects true scheduling backlogs and HBM KV exhaustion early enough to provision replicas before p99 TTFT collapses.",
+      },
+    ],
+  },
+  {
     "slug": "constrained-decoding-xgrammar-llguidance-vllm-v1-agent-architecture",
     "title": "Constrained Decoding at Enterprise Scale: XGrammar 2, LLGuidance, and Eliminating Continuous Batching p99 Tail Latency in vLLM V1 Agents",
     "subtitle": "Why naive JSON-mode prompting and synchronous CPU logit processors collapse GPU throughput under multi-agent concurrency—and how systems architects combine pushdown automata, async bitmask overlap, and jump-forward decoding for deterministic tool calling.",
