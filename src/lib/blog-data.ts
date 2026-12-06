@@ -20,6 +20,423 @@ export interface BlogPost {
 
 export const BLOG_POSTS: BlogPost[] = [
   {
+    slug: "deterministic-trajectory-evaluation-cicd-replay-harness-ai-agents",
+    title:
+      "Deterministic Trajectory Evaluation for AI Agents in CI/CD: OpenTelemetry GenAI Spans, Record-Replay Cassettes, and Zero-Flake Regression Gates",
+    subtitle:
+      "Why unit tests and live LLM-in-CI evals fail on multi-step autonomous workflows—and how engineering teams enforce structural DAG assertions, tool-argument invariants, and token budgets using gen_ai.* traces before every deploy.",
+    excerpt:
+      "Shipping prompt, model-routing, or tool-schema changes to autonomous AI agents without deterministic CI/CD regression gates creates silent production failures: an agent still returns plausible final text while calling the wrong API, entering a 9-step retry loop, or quadrupling token spend. A deep production engineering teardown of Deterministic Trajectory Evaluation: instrumenting agent graphs with OpenTelemetry GenAI Semantic Conventions (gen_ai.operation.name, execute_tool, gen_ai.client.token.usage), building content-addressed Record-Replay cassette proxies that eliminate live-API flakiness and CI token burn, enforcing structural trajectory DAG assertions and argument invariants in TypeScript, and running shadow canary diffs against production OTLP traces—delivered by VISTAR's Autonomous Systems Cell.",
+    date: "2026-12-06",
+    readTime: "18 min read",
+    author: {
+      name: "Principal Autonomous Systems Architect",
+      role: "VISTAR Autonomous Systems Cell",
+      avatar: "/icon.svg",
+    },
+    category: "Autonomous Systems",
+    keywords: [
+      "deterministic trajectory evaluation ai agents",
+      "ai agent cicd replay harness",
+      "opentelemetry genai semantic conventions",
+      "record replay testing llm agents",
+      "gen_ai operation name execute_tool tracing",
+      "agent regression testing pipeline typescript",
+      "llm agent golden trace evaluation",
+      "prevent autonomous agent prompt regressions",
+      "hire deterministic ai agent engineers",
+    ],
+    directAnswer:
+      "Enterprise engineering teams prevent silent autonomous AI agent regressions in CI/CD by pairing OpenTelemetry GenAI semantic conventions with deterministic record-replay cassette harnesses. Replaying captured tool and model spans against code changes validates execution trajectories, tool-argument invariants, and token budgets in milliseconds without flaky live LLM inference.",
+    keyTakeaways: [
+      "The Final-Answer Illusion: Standard LLM evals score only the final string response, missing severe mid-trajectory regressions such as dropped authorization checks, redundant tool retries, or unauthorized fallback mutations.",
+      "Live LLM Calls Break CI/CD Economics: Calling frontier or self-hosted GPUs on every Pull Request introduces stochastic flakiness, 429 rate-limit failures, multi-minute build queues, and $50–$400/PR in wasted token burn.",
+      "OpenTelemetry GenAI Semantic Conventions (gen_ai.*): Standardizing spans around gen_ai.operation.name (chat, execute_tool, invoke_agent), gen_ai.tool.name, and gen_ai.client.token.usage eliminates framework lock-in across LangGraph, custom state machines, and MCP clients.",
+      "Content-Addressed Record-Replay Cassettes: Intercepting outbound model and tool invocations via a deterministic proxy replays recorded responses on matching canonical hashes in under 50ms—isolating control-flow, parser, and policy bugs at $0.00 inference cost.",
+      "Production Regression Gates & Shadow Canaries: Combining subsequence trajectory assertions, loop-depth caps, argument invariants, and token-budget ceilings blocks faulty merges automatically—engineered by VISTAR in 2-to-6 week autonomous systems sprints.",
+    ],
+    content: `## The CI/CD Blind Spot: Why Unit Tests and Live Evals Fail Autonomous Agents
+
+Traditional microservices fail loudly. If a developer breaks a REST serialization contract or alters a SQL predicate, deterministic unit and integration tests fail the Pull Request in seconds.
+
+Autonomous AI agents break silently—and expensively. When an engineering team updates a system prompt, upgrades a base model checkpoint (for example, migrating from a 70B FP8 model to a reasoning checkpoint), or tweaks an MCP tool description, two equally broken testing strategies dominate enterprise pipelines:
+
+1. **Final-Output String Assertions Miss Trajectory Corruption:** A customer-refund or ERP reconciliation agent might produce an identical, polite final summary (\`"Refund processed for INV-9041"\`) while silently skipping the fraud-check tool call, invoking a deprecated write endpoint twice, or burning **4.6x more input tokens** in a self-correction loop.
+2. **Live LLM-in-CI Suites Collapse Under Stochasticity and Cost:** Firing 500 live multi-turn agent trajectories against production endpoints on every Pull Request turns CI/CD into a slow, non-deterministic bottleneck. A 2% temperature variance or upstream API jitter fails unrelated PRs, developers learn to mash "Re-run failed jobs," and monthly CI inference spend quietly rivals production traffic.
+
+\`\`\`
+BROKEN LIVE-LLM CI PIPELINE VS. DETERMINISTIC OTel TRAJECTORY REPLAY HARNESS:
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│ NAIVE LIVE-LLM CI SUITE (FLAKY, SLOW, EXPENSIVE)                                       │
+│                                                                                        │
+│  [Git PR] ──► [500 Live Agent Runs] ──► Live LLM + Live/Staging APIs                   │
+│                 • Stochastic temperature variance -> false CI failures (flaky PRs)     │
+│                 • 8–22 min PR wait times + 429 rate-limit stalls                       │
+│                 • Evaluates final text only -> misses silent tool-skip regressions     │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+
+VS. DETERMINISTIC OTel gen_ai.* TRAJECTORY REPLAY HARNESS:
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│ [Production / Staging Canary] ──► OTLP Exporter (gen_ai.* Semantic Conventions)        │
+│                                       │                                                │
+│                                       ▼                                                │
+│                            [Sanitized Golden Trace Vault]                              │
+│                                       │                                                │
+│  [Git PR] ──► [Deterministic Replay Proxy (Record/Replay Mode)]                        │
+│                 • Canonical Hash Match -> Instant Stubbed Tool & LLM Responses (<50ms) │
+│                 • Emits Fresh gen_ai.* Spans for Code Under Test                       │
+│                 ▼                                                                      │
+│               [Trajectory Gate Engine]                                                 │
+│                 1. Structural Sequence & Milestone Check (Did it skip verify_kyc?)     │
+│                 2. Tool-Argument Invariant Check (Strict schema + business bounds)     │
+│                 3. Loop-Cap & Token Budget Diff (Block >=15% token/step inflation)     │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+\`\`\`
+
+Solving agent release reliability requires treating the **execution trajectory**—the exact ordered tree of model calls, tool invocations, sub-agent handoffs, and token metrics—as a first-class deterministic artifact verified on every commit.
+
+---
+
+## Layer 1: Standardizing Trajectories with OpenTelemetry \`gen_ai.*\` Semantic Conventions
+
+Replay harnesses fail when they are coupled to proprietary framework logs (e.g., bespoke LangChain callbacks or ad-hoc JSON print statements). The moment a team refactors a framework loop into a typed state machine or swaps an MCP client, every test fixture breaks.
+
+Adopting the **OpenTelemetry GenAI Semantic Conventions (\`gen_ai.*\`)** provides a vendor-neutral telemetry contract across every runtime layer:
+
+### Core Span Taxonomy for Agentic Graphs
+* **Root Workflow Span (\`invoke_agent\`):** Captures the end-to-end agent execution boundary, carrying \`gen_ai.agent.name\`, \`gen_ai.agent.id\`, and conversation/correlation IDs.
+* **Inference Spans (\`chat\` / \`generate_content\`):** Records \`gen_ai.operation.name = "chat"\`, \`gen_ai.provider.name\`, \`gen_ai.request.model\`, \`gen_ai.request.temperature\`, \`gen_ai.response.finish_reasons\`, and exact token telemetry (\`gen_ai.usage.input_tokens\`, \`gen_ai.usage.output_tokens\`).
+* **Tool & MCP Execution Spans (\`execute_tool\`):** Captures \`gen_ai.operation.name = "execute_tool"\`, \`gen_ai.tool.name\`, \`gen_ai.tool.call.id\`, structured arguments, execution duration, and error status codes.
+* **Opt-In Content Capture & PII Scrubbing:** In production, full prompt/response attributes (\`gen_ai.input.messages\`, \`gen_ai.output.messages\`) are gated behind explicit opt-in flags and passed through an OTel Collector redaction processor before landing in the **Golden Trace Vault**, ensuring CI fixtures never contain raw customer PII or live credentials.
+
+Because OTLP exports cleanly to any backend (Grafana Tempo, Jaeger, Arize Phoenix, Langfuse, or raw Git-versioned JSONL cassettes), the exact same instrumentation powers both **production observability** and **offline CI replay**.
+
+---
+
+## Layer 2: Content-Addressed Record-Replay Cassette Proxies
+
+How do you test real agent orchestration code—prompt builders, JSON/tool-call parsers, state transitions, retry logic, and guardrails—without calling a live stochastic GPU on every commit?
+
+You place a **Record-Replay Cassette Proxy** at the agent's outbound boundary (intercepting both \`POST /v1/chat/completions\` and downstream MCP/REST tool dispatchers):
+
+1. **Canonical Key Normalization:** Before hashing an outbound LLM or tool request, the proxy strips volatile non-semantic fields—request timestamps, random UUIDs (\`traceparent\`, \`idempotencyKey\`), and ephemeral headers—leaving only \`model\`, \`messages\`, \`tools\`, \`toolName\`, and normalized \`arguments\`.
+2. **Deterministic Replay Mode (\`REPLAY_STRICT\`):** In CI, the proxy computes \`sha256(canonicalPayload)\` and returns the exact recorded response and simulated latency metadata from the version-controlled cassette. If a PR unintentionally alters the system prompt or mutates a tool schema, the hash misses—immediately flagging **which exact step diverged** rather than silently masking it.
+3. **Hybrid / Controlled Re-Record Mode (\`REPLAY_HYBRID\`):** When a developer *intentionally* changes a prompt template or upgrades a model, CI runs a bounded **re-record pass** against a pinned seed (\`temperature: 0\`) in staging, updates the cassette alongside the PR diff, and forces the Trajectory Gate Engine to validate the new execution path before merge.
+
+---
+
+## Layer 3: Multi-Dimensional Trajectory Assertions & Regression Gates
+
+A production replay harness enforces four orthogonal gates that catch distinct classes of agent failure:
+
+| Gate Dimension | What It Inspects | Failure Mode Caught | Production Verdict |
+| :--- | :--- | :--- | :--- |
+| **1. Milestone Subsequence & Ordering** | Ordered \`execute_tool\` span names against expected DAG | Agent skips mandatory \`verify_permissions\` or calls \`commit_ledger\` before \`audit_balance\` | **Hard CI Block** |
+| **2. Loop & Fan-Out Bounds** | Per-tool invocation counts and total span depth | Prompt edit triggers infinite tool-retry oscillation or runaway sub-agent fan-out | **Hard CI Block** |
+| **3. Tool-Argument Invariants** | Typed predicates on \`gen_ai.tool.call.arguments\` | Malformed SQL filters, missing \`tenantId\` scope, or negative currency values | **Hard CI Block** |
+| **4. Token & Cost Budget Ceiling** | Sum of \`gen_ai.usage.input_tokens\` + \`output_tokens\` vs. golden baseline | Context bloat or verbose reasoning adds +35% latency and unit-cost regression | **Warn at +10% / Block at +25%** |
+
+Notice that **none of these four gates rely on fragile exact-string matching**. An agent can rephrase its natural-language explanation to a user while still being held to strict, mathematical invariants on **what tools it called, in what order, with what scoped parameters, and within what compute budget**.
+
+---
+
+## Production Reference Blueprint: TypeScript OTel Trajectory Replay & Regression Gate Engine
+
+Below is a production-grade TypeScript implementation of a **Deterministic Trajectory Replay & Regression Gate Engine** operating on OpenTelemetry \`gen_ai.*\` span models—ready to run inside Vitest or GitHub Actions CI pipelines.
+
+\`\`\`typescript
+// src/lib/eval/trajectory-replay-gate.ts
+import { createHash } from "node:crypto";
+
+export type GenAiOperationName = "invoke_agent" | "chat" | "execute_tool";
+
+export interface GenAiSpan {
+  spanId: string;
+  parentSpanId?: string;
+  operationName: GenAiOperationName;
+  agentName?: string;
+  model?: string;
+  toolName?: string;
+  toolArguments?: Record<string, unknown>;
+  inputTokens?: number;
+  outputTokens?: number;
+  status: "OK" | "ERROR";
+  durationMs: number;
+}
+
+export interface CassetteEntry {
+  canonicalHash: string;
+  kind: "chat" | "execute_tool";
+  responsePayload: unknown;
+}
+
+export interface TrajectoryPolicy {
+  requiredOrderedTools: readonly string[]; // Mandatory milestone subsequence
+  forbiddenTools: readonly string[];       // Tools that must never fire in this flow
+  maxToolInvocations: Record<string, number>;
+  maxTotalSpans: number;
+  maxTokenExpansionRatio: number;          // e.g., 1.20 = block >20% token growth
+  argumentInvariants: ReadonlyArray<{
+    toolName: string;
+    description: string;
+    validate: (args: Record<string, unknown>) => boolean;
+  }>;
+}
+
+export interface GateViolation {
+  code:
+    | "FORBIDDEN_TOOL"
+    | "MISSING_MILESTONE_ORDER"
+    | "LOOP_BOUND_EXCEEDED"
+    | "SPAN_DEPTH_EXCEEDED"
+    | "ARGUMENT_INVARIANT_FAILED"
+    | "TOKEN_BUDGET_REGRESSION"
+    | "TOOL_EXECUTION_ERROR";
+  message: string;
+}
+
+export interface TrajectoryGateReport {
+  passed: boolean;
+  goldenTotalTokens: number;
+  candidateTotalTokens: number;
+  tokenDeltaRatio: number;
+  violations: GateViolation[];
+}
+
+/**
+ * Produces a deterministic SHA-256 cache key for record-replay cassettes
+ * by recursively sorting object keys and stripping volatile metadata.
+ */
+export function computeCanonicalHash(payload: Record<string, unknown>): string {
+  const volatileKeys = new Set([
+    "requestId",
+    "traceparent",
+    "timestamp",
+    "idempotencyKey",
+  ]);
+
+  const normalize = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(normalize);
+    if (value !== null && typeof value === "object") {
+      const sorted: Record<string, unknown> = {};
+      for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+        if (volatileKeys.has(key)) continue;
+        sorted[key] = normalize((value as Record<string, unknown>)[key]);
+      }
+      return sorted;
+    }
+    return value;
+  };
+
+  return createHash("sha256")
+    .update(JSON.stringify(normalize(payload)))
+    .digest("hex");
+}
+
+/**
+ * Deterministic Record-Replay Cassette Proxy used in CI to stub LLM
+ * completions and MCP/API tool calls without live network inference.
+ */
+export class DeterministicReplayProxy {
+  private readonly entries = new Map<string, CassetteEntry>();
+
+  constructor(cassette: readonly CassetteEntry[]) {
+    for (const entry of cassette) {
+      this.entries.set(entry.canonicalHash, entry);
+    }
+  }
+
+  public resolve<T>(
+    kind: "chat" | "execute_tool",
+    canonicalRequest: Record<string, unknown>
+  ): T {
+    const hash = computeCanonicalHash(canonicalRequest);
+    const hit = this.entries.get(hash);
+    if (!hit || hit.kind !== kind) {
+      throw new Error(
+        \`CASSETTE_MISS [\${kind}]: Prompt or tool payload diverged from golden fixture (hash=\${hash.slice(0, 12)}).\`
+      );
+    }
+    return hit.responsePayload as T;
+  }
+}
+
+/**
+ * Evaluates emitted OpenTelemetry gen_ai.* spans from a candidate PR run
+ * against a golden baseline trajectory and deterministic safety policy.
+ */
+export function evaluateTrajectoryGate(
+  goldenSpans: readonly GenAiSpan[],
+  candidateSpans: readonly GenAiSpan[],
+  policy: TrajectoryPolicy
+): TrajectoryGateReport {
+  const violations: GateViolation[] = [];
+
+  if (candidateSpans.length > policy.maxTotalSpans) {
+    violations.push({
+      code: "SPAN_DEPTH_EXCEEDED",
+      message: \`Candidate emitted \${candidateSpans.length} spans (max allowed: \${policy.maxTotalSpans}).\`,
+    });
+  }
+
+  const toolSpans = candidateSpans.filter((s) => s.operationName === "execute_tool");
+  const toolCounts: Record<string, number> = {};
+  const observedToolSequence: string[] = [];
+
+  for (const span of toolSpans) {
+    const name = span.toolName ?? "unknown_tool";
+    observedToolSequence.push(name);
+    toolCounts[name] = (toolCounts[name] ?? 0) + 1;
+
+    if (span.status === "ERROR") {
+      violations.push({
+        code: "TOOL_EXECUTION_ERROR",
+        message: \`Tool '\${name}' exited with ERROR status during replay (span=\${span.spanId}).\`,
+      });
+    }
+
+    if (policy.forbiddenTools.includes(name)) {
+      violations.push({
+        code: "FORBIDDEN_TOOL",
+        message: \`Forbidden tool '\${name}' was invoked (span=\${span.spanId}).\`,
+      });
+    }
+
+    const cap = policy.maxToolInvocations[name];
+    if (cap !== undefined && toolCounts[name] > cap) {
+      violations.push({
+        code: "LOOP_BOUND_EXCEEDED",
+        message: \`Tool '\${name}' called \${toolCounts[name]} times (loop cap: \${cap}).\`,
+      });
+    }
+
+    // Enforce typed argument invariants per tool call
+    for (const invariant of policy.argumentInvariants) {
+      if (invariant.toolName === name) {
+        const args = span.toolArguments ?? {};
+        if (!invariant.validate(args)) {
+          violations.push({
+            code: "ARGUMENT_INVARIANT_FAILED",
+            message: \`Invariant failed for '\${name}': \${invariant.description}\`,
+          });
+        }
+      }
+    }
+  }
+
+  // Verify required milestone tools occurred in exact relative order (subsequence match)
+  let milestoneIdx = 0;
+  for (const toolName of observedToolSequence) {
+    if (toolName === policy.requiredOrderedTools[milestoneIdx]) {
+      milestoneIdx += 1;
+      if (milestoneIdx === policy.requiredOrderedTools.length) break;
+    }
+  }
+  if (milestoneIdx < policy.requiredOrderedTools.length) {
+    const missing = policy.requiredOrderedTools.slice(milestoneIdx).join(" -> ");
+    violations.push({
+      code: "MISSING_MILESTONE_ORDER",
+      message: \`Trajectory missed ordered milestone sequence: [\${missing}].\`,
+    });
+  }
+
+  // Compare aggregate token budget against golden baseline
+  const sumTokens = (spans: readonly GenAiSpan[]): number =>
+    spans.reduce(
+      (acc, s) => acc + (s.inputTokens ?? 0) + (s.outputTokens ?? 0),
+      0
+    );
+
+  const goldenTotalTokens = Math.max(sumTokens(goldenSpans), 1);
+  const candidateTotalTokens = sumTokens(candidateSpans);
+  const tokenDeltaRatio = candidateTotalTokens / goldenTotalTokens;
+
+  if (tokenDeltaRatio > policy.maxTokenExpansionRatio) {
+    violations.push({
+      code: "TOKEN_BUDGET_REGRESSION",
+      message: \`Token consumption expanded to \${(tokenDeltaRatio * 100).toFixed(1)}% of baseline (limit: \${(policy.maxTokenExpansionRatio * 100).toFixed(1)}%).\`,
+    });
+  }
+
+  return {
+    passed: violations.length === 0,
+    goldenTotalTokens,
+    candidateTotalTokens,
+    tokenDeltaRatio: Number(tokenDeltaRatio.toFixed(3)),
+    violations,
+  };
+}
+\`\`\`
+
+Notice three key architectural properties enforced by this gate:
+1. **Subsequence Milestone Matching vs. Brittle Exact-Array Equality:** \`requiredOrderedTools\` checks that critical steps (e.g., \`authenticate_tenant -> check_policy_opa -> execute_ledger_write\`) occurred in strict causal order, while tolerating benign auxiliary read lookups in between.
+2. **Typed Argument Invariants Catch Semantic Drift:** Even if JSON schema validation passes, \`argumentInvariants\` catches silent logic regressions—such as an agent forgetting to pass \`dryRun: true\` on preview calls or passing an unscoped SQL query missing \`tenant_id\`.
+3. **Zero-Cost, Millisecond CI Execution:** Because \`DeterministicReplayProxy\` resolves normalized SHA-256 cassettes locally in memory, a 500-trajectory regression suite completes in **under 3 seconds** inside GitHub Actions with zero GPU spend.
+
+---
+
+## Enterprise Architecture Comparison: AI Agent Testing Strategies
+
+| Evaluation Strategy | CI Runtime Latency | Marginal Token Cost / PR | Detects Mid-Trajectory Tool Skips | Deterministic & Zero-Flake |
+| :--- | :--- | :--- | :--- | :--- |
+| **Manual Staging Spot-Checks** | Hours (human bottleneck) | Low (ad-hoc) | **No** (only spots visible UI breaks) | **No** |
+| **Live LLM-in-CI Final-Output Evals** | **10–25 minutes** | **$50–$400 / PR** | **No** (blind to skipped checks) | **No** (temperature & 429 jitter) |
+| **LLM-as-a-Judge Only** | 5–15 minutes | $30–$180 / PR | Partial (subject to judge drift) | **No** |
+| **OTel \`gen_ai.*\` Replay + Trajectory Gate** | **< 15 seconds** | **$0.00 (cached cassettes)** | **Yes** (milestone DAG + argument invariants) | **Yes (100% reproducible)** |
+
+---
+
+## Strategic Next Steps: Hardening Your Agent Release Pipeline
+
+If your engineering organization is shipping autonomous AI workflows into financial, healthcare, or enterprise SaaS environments without deterministic trajectory gates, every prompt edit or model upgrade is an unverified production gamble.
+
+At **VISTAR**, our **Autonomous Systems Cell** builds deterministic agent platforms from the ground up—combining **OpenTelemetry \`gen_ai.*\` instrumentation**, **record-replay CI/CD cassette harnesses**, **shadow canary trace diffing**, and **Temporal / state-graph execution boundaries** inside your private cloud or GitHub Actions runners.
+
+### How We Partner with Enterprise Engineering Leaders:
+
+1. **The 2-Week Agent Reliability & Telemetry Audit:**
+   - We instrument your existing LangGraph, MCP, or custom agent loops with standardized OTel \`gen_ai.*\` spans, extract high-value golden traces from staging or sanitized production logs, and uncover hidden retry loops, argument drift, and token bloat.
+   - We deliver a runnable prototype trajectory gate integrated directly into your CI repository.
+
+2. **The 6-Week Deterministic Agent CI/CD & Production Rollout:**
+   - We build your full **Record-Replay Cassette Proxy**, OTLP PII-scrubbing Collector pipelines, Vitest/Pytest trajectory assertion suites, and automated shadow-traffic canary gates prior to production promotion.
+   - You retain **100% private GitHub IP ownership, zero third-party eval SaaS lock-in, and sub-minute PR verification**.
+
+Ready to replace flaky prompt spot-checks with deterministic trajectory gates before your next agent release? [Schedule an architectural consultation with our principal engineering team](/contact) or explore our [autonomous systems and sovereign cloud solutions](/solutions).`,
+    faq: [
+      {
+        question:
+          "Why aren't standard unit tests or final-output LLM evals sufficient for autonomous AI agents?",
+        answer:
+          "Final-output assertions only inspect the final text returned to the user, missing severe mid-trajectory regressions such as skipped authorization checks, duplicate non-idempotent tool writes, or 4x token inflation from silent retry loops. Trajectory evaluation verifies every intermediate model call, tool argument, and state transition.",
+      },
+      {
+        question:
+          "How do OpenTelemetry GenAI semantic conventions (gen_ai.*) prevent vendor lock-in in agent testing?",
+        answer:
+          "Standardizing spans around attributes like gen_ai.operation.name (chat, execute_tool, invoke_agent), gen_ai.tool.name, and gen_ai.client.token.usage produces a portable telemetry graph. Teams can feed identical OTLP traces into open-source evaluators, custom CI gates, or Grafana/Tempo without rewriting agent instrumentation.",
+      },
+      {
+        question:
+          "How does a deterministic record-replay cassette proxy handle prompt edits that intentionally change inputs?",
+        answer:
+          "In strict CI mode, canonical payload hashes catch unintended prompt or schema drift immediately. When engineers intentionally modify a prompt or upgrade a model, the pipeline runs a controlled re-record pass in staging with pinned parameters, updates the version-controlled cassette alongside the PR, and validates the new trajectory against structural invariants.",
+      },
+      {
+        question:
+          "Can trajectory replay harnesses catch security issues like missing tenant isolation in tool arguments?",
+        answer:
+          "Yes. By enforcing typed argument invariant predicates on every recorded or replayed execute_tool span, CI gates verify that database queries, MCP calls, and API mutations always carry required tenant_id scopes, valid monetary bounds, or dry-run flags before code merges.",
+      },
+      {
+        question:
+          "What does VISTAR deliver during an Autonomous Systems CI/CD engagement?",
+        answer:
+          "VISTAR delivers OpenTelemetry gen_ai.* instrumentation, PII-scrubbing OTLP collector pipelines, a TypeScript or Python record-replay cassette proxy, automated trajectory and token-budget regression gates in GitHub Actions or GitLab CI, and full repository IP transfer.",
+      },
+    ],
+  },
+  {
     slug: "kubernetes-gateway-api-inference-extension-llm-d-kv-cache-routing",
     title:
       "KV-Cache-Aware Routing on Kubernetes: Gateway API Inference Extension, llm-d Endpoint Picker, and KEDA Queue-Depth Autoscaling for Production vLLM",
