@@ -20,6 +20,349 @@ export interface BlogPost {
 
 export const BLOG_POSTS: BlogPost[] = [
   {
+    slug: "kubernetes-dra-partitionable-mig-multi-tenant-gpu-inference",
+    title:
+      "Multi-Tenant GPU Isolation on Kubernetes: Dynamic Resource Allocation (DRA), Partitionable NVIDIA MIG, and CEL Scheduling for Sovereign AI",
+    subtitle:
+      "Why integer nvidia.com/gpu device plugins, GPU time-slicing, and static MIG node pools fail multi-tenant enterprise inference—and how platform teams deploy resource.k8s.io/v1 ResourceClaimTemplates, sharedCounters, and Container Device Interface (CDI) isolation.",
+    excerpt:
+      "Enterprise platform teams running private 8B–32B SLMs, embedding services, guardrail classifiers, and periodic 70B+ fine-tuning on shared Kubernetes GPU clusters hit a structural efficiency and security wall: legacy nvidia.com/gpu integer device plugins lock an entire 80GB H100 or 141GB H200 to a single small model, while software time-slicing and MPS share fault domains and memory controllers—causing noisy-neighbor tail-latency spikes and cross-tenant CUDA OOM crashes. Meanwhile, static MIG node pools require draining nodes whenever workload shapes shift. A deep production infrastructure teardown of Kubernetes Dynamic Resource Allocation (resource.k8s.io/v1): replacing legacy device plugins with dra-driver-nvidia-gpu ResourceSlices, declarative CEL attribute selectors in ResourceClaimTemplates, partitionable MIG sharedCounters for zero-drain elasticity, CDI hardware injection, and TypeScript admission policy gates—delivered by VISTAR's Sovereign Cloud Cell.",
+    date: "2026-12-07",
+    readTime: "17 min read",
+    author: {
+      name: "Principal Sovereign Infrastructure Architect",
+      role: "VISTAR Sovereign Cloud Cell",
+      avatar: "/icon.svg",
+    },
+    category: "Sovereign Cloud",
+    keywords: [
+      "kubernetes dynamic resource allocation nvidia mig",
+      "resource.k8s.io/v1 gpu scheduling",
+      "partitionable mig dra-driver-nvidia-gpu",
+      "multi-tenant vllm gpu isolation kubernetes",
+      "kubernetes dra vs time slicing vs mps",
+      "cel device selector resourceclaimtemplate gpu",
+      "sovereign ai gpu cluster utilization",
+      "sharedcounters kubernetes dra mig",
+      "hire sovereign ai kubernetes infrastructure engineers",
+    ],
+    directAnswer:
+      "Enterprise AI platforms eliminate multi-tenant GPU waste and noisy-neighbor tail latency on Kubernetes by pairing Dynamic Resource Allocation (resource.k8s.io/v1) with partitionable NVIDIA MIG profiles. Declarative ResourceClaimTemplates, CEL attribute selectors, and sharedCounters allocate hardware-isolated VRAM and compute slices dynamically without static node drains or fragile time-slicing.",
+    keyTakeaways: [
+      "The Whole-GPU Allocation Tax: Legacy Kubernetes Device Plugins (nvidia.com/gpu: 1) treat 80GB H100s and 141GB H200s as indivisible integers, leaving 65–80% of HBM and tensor compute idle on 8B–32B inference, embedding, and guardrail pods.",
+      "Why Time-Slicing & MPS Fail Regulated Multi-Tenancy: Software GPU sharing multiplexes contexts over a single fault domain and memory controller—allowing one tenant's memory spike or CUDA fault to trigger cross-pod OOMs and p99 TTFT collapses.",
+      "Kubernetes DRA (resource.k8s.io/v1 GA): Graduating to GA in Kubernetes v1.34+, DeviceClass, ResourceSlice, and ResourceClaimTemplate replace brittle node labels with Common Expression Language (CEL) selectors and Container Device Interface (CDI) injection.",
+      "Partitionable MIG & sharedCounters: The open-source dra-driver-nvidia-gpu advertises mutually exclusive hardware profiles across full GPUs (7g.80gb) and isolated MIG partitions (1g.10gb, 2g.20gb, 3g.40gb) without manual node drains.",
+      "Admission-Enforced VRAM & Isolation Contracts: VISTAR pairs DRA scheduling with CI/webhook policy gates that match vLLM memory budgets to exact MIG slice capacity—delivered in 2-to-6 week sovereign cloud sprints.",
+    ],
+    content: `## The Multi-Tenant GPU Paradox: Whole-Card Waste vs. Software Time-Slicing Collapse
+
+Enterprise AI teams operating private Kubernetes GPU clusters rarely run a single monolithic model. A realistic production platform runs **specialized Small Language Models (8B–32B)** for domain workflows, **high-throughput embedding models**, **latency-critical guardrail classifiers**, **tenant-isolated LoRA or customer-dedicated \`vLLM\` endpoints**, and **burst 70B+ batch/fine-tuning jobs**.
+
+Under legacy Kubernetes GPU scheduling, platform architects are forced into three losing compromises:
+
+1. **Whole-Card Integer Waste (\`nvidia.com/gpu: 1\`):** The legacy Kubernetes Device Plugin framework only understands opaque integer counts. Assigning a 7B guardrail classifier or a 16GB quantized model to a dedicated 80GB H100 or 141GB H200 wastes **65–80% of expensive HBM3/HBM3e capacity and compute**.
+2. **Time-Slicing & MPS Noisy-Neighbor Meltdowns:** Sharing a physical GPU via Kubernetes time-slicing, NVIDIA MPS, or user-space CUDA interception layers creates **zero hardware memory or fault isolation**. A single tenant pod hitting an unexpected context-length burst can starve shared memory bandwidth, spike \`p99\` Time-to-First-Token (TTFT) across every co-located team, or crash the shared CUDA context—violating SOC2 and regulated financial/healthcare tenant boundaries.
+3. **Static MIG Node-Pool Rigidity:** Pre-carving nodes into static Multi-Instance GPU (MIG) profiles via \`nvidia-mig-manager\` restores silicon-level isolation, but locks cluster topology into fixed ratios. Shifting capacity from \`1g.10gb\` inference slices to a \`7g.80gb\` batch fine-tuning job requires cordoning nodes, draining active inference pods, mutating node labels, and waiting for daemonset reconfiguration.
+
+\`\`\`
+LEGACY GPU SHARING VS. KUBERNETES DRA (resource.k8s.io/v1) + PARTITIONABLE MIG:
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│ LEGACY DEVICE PLUGIN + TIME-SLICING / STATIC MIG (WASTEFUL OR FRAGILE)                 │
+│                                                                                        │
+│  Option A (Time-Slicing): [Tenant A Pod] + [Tenant B Pod] ──► Shared HBM & Fault Domain│
+│                           • Tenant A memory spike -> Tenant B CUDA OOM & TTFT meltdown │
+│  Option B (Static MIG):   Fixed Node Labels (all-1g.10gb) -> Cannot schedule 7g.80gb   │
+│                           • Requires node cordon + drain + manual label flip           │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+
+VS. KUBERNETES DRA (resource.k8s.io/v1) + dra-driver-nvidia-gpu:
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│ KUBE-SCHEDULER (Native DRA Plugin + sharedCounters Mutual Exclusivity)                 │
+│    ▲                                                                                   │
+│    │  Reads cluster ResourceSlices (H100/H200 topology, MIG profiles, free counters)   │
+│    │                                                                                   │
+│  [Pod Deployment] ──► ResourceClaimTemplate (CEL: profile == '3g.40gb' || full GPU)    │
+│    │                                                                                   │
+│    ▼  Binds Claim -> Provisions Partition -> Injects via CDI (Container Device Iface)  │
+│  [Physical GPU (NVIDIA H100/H200)]                                                     │
+│    ├── MIG Slice 0 (3g.40gb, Tenant A): Isolated SMs, L2 cache, HBM memory controllers │
+│    ├── MIG Slice 1 (2g.20gb, Tenant B): Zero cross-tenant fault or bandwidth bleed     │
+│    └── MIG Slice 2 (1g.10gb, Guardrail): Dedicated hardware QoS guarantee              │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+\`\`\`
+
+Solving multi-tenant GPU economics without sacrificing tenant isolation requires moving off integer Device Plugins onto **Kubernetes Dynamic Resource Allocation (DRA)**—which graduated to **General Availability (\`resource.k8s.io/v1\`)** in **Kubernetes v1.34+**—paired with **partitionable NVIDIA MIG devices** managed by **\`dra-driver-nvidia-gpu\`**.
+
+---
+
+## Layer 1: Kubernetes DRA (\`resource.k8s.io/v1\`) and Structured Hardware Contracts
+
+Unlike legacy device plugins that only expose flat integer counters to \`kube-scheduler\`, **DRA** introduces a declarative, storage-like hardware control plane modeled around four first-class Kubernetes API primitives:
+
+* **\`DeviceClass\` (\`gpu.nvidia.com\` / \`mig.nvidia.com\`):** Cluster-scoped definitions registered by the NVIDIA DRA driver. A \`DeviceClass\` establishes the matching scope and default configuration parameters for physical GPUs or MIG partitions.
+* **\`ResourceSlice\`:** Published automatically per node by the node-local DRA driver kubelet plugin. Instead of brittle \`nodeSelector\` string labels (\`nvidia.com/gpu.product=H100...\`), each \`ResourceSlice\` exposes rich structured attributes—architecture, exact HBM capacity, CUDA compute capability, driver version, NVLink/PCIe topology, and available MIG profiles.
+* **\`ResourceClaimTemplate\` & \`ResourceClaim\`:** Workload teams declare exact hardware constraints using **Common Expression Language (CEL)** expressions inside a \`ResourceClaimTemplate\`. Kubernetes creates per-Pod \`ResourceClaim\` instances tied cleanly to Pod lifecycles and garbage collection.
+* **Container Device Interface (CDI) Injection:** Once \`kube-scheduler\` binds a claim, the DRA driver prepares the hardware slice on the target node and passes a standardized **CDI specification** to \`containerd\` / \`CRI-O\`, mounting only the authorized MIG device nodes and libraries into the container with zero host-GPU visibility.
+
+---
+
+## Layer 2: Partitionable MIG & \`sharedCounters\` Mutual Exclusivity
+
+The breakthrough for sovereign AI clusters is **Partitionable Devices**—eliminating the trade-off between static MIG slices and full-GPU workloads.
+
+On NVIDIA Hopper (\`H100\` / \`H200\`), Ampere (\`A100\`), and Blackwell GPUs, a single physical card can be carved into hardware-isolated **MIG instances** (such as \`1g.10gb\`, \`2g.20gb\`, \`3g.40gb\`, \`4g.40gb\`, or full \`7g.80gb\` / \`7g.141gb\` profiles on H100/H200). Each MIG partition owns **physically separated Streaming Multiprocessors (SMs), L2 cache slices, memory controllers, and HBM channels**.
+
+With **partitionable DRA \`ResourceSlices\`**:
+1. **Mutual Exclusivity via \`sharedCounters\`:** The DRA driver advertises both the full physical GPU device *and* its compatible MIG partition geometries inside the node's \`ResourceSlice\`, linked through \`sharedCounters\` (representing physical GPC slices and HBM banks).
+2. **Scheduler-Time Conflict Prevention:** When a tenant claims a \`3g.40gb\` MIG slice on GPU 0, \`kube-scheduler\` atomically decrements the underlying \`sharedCounters\` on GPU 0. That GPU can still accept another \`3g.40gb\` or \`1g.10gb\` inference pod on its remaining free slices—but \`kube-scheduler\` immediately marks the full \`7g.80gb\` device on GPU 0 as unavailable until the inference slices are released.
+3. **Zero-Drain Elastic Rebalancing:** When off-peak inference replicas scale down via KEDA or HPA, their \`ResourceClaim\` objects terminate, freeing the \`sharedCounters\` so an overnight \`7g.80gb\` evaluation or LoRA fine-tuning job can claim the full physical GPU cleanly without node cordons or operator intervention.
+
+---
+
+## Production Blueprint: Declarative \`resource.k8s.io/v1\` Manifests & Policy Gate
+
+### 1. Kubernetes \`ResourceClaimTemplate\` & \`vLLM\` Multi-Tenant Deployment
+
+Below is a production \`resource.k8s.io/v1\` configuration requesting a hardware-isolated \`3g.40gb\` NVIDIA MIG slice via CEL attribute filtering for a tenant-dedicated \`vLLM\` inference deployment:
+
+\`\`\`yaml
+# k8s/dra/mig-3g40gb-claim-template.yaml
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: vllm-tenant-mig-3g40gb
+  namespace: tenant-finops-prod
+spec:
+  spec:
+    devices:
+      requests:
+        - name: isolated-mig
+          exactly:
+            deviceClassName: mig.nvidia.com
+            allocationMode: ExactCount
+            count: 1
+            selectors:
+              - cel:
+                  expression: >-
+                    device.attributes['gpu.nvidia.com'].architecture == 'Hopper' &&
+                    device.attributes['mig.nvidia.com'].profile == '3g.40gb' &&
+                    device.capacity['mig.nvidia.com'].memory >= quantity('38Gi')
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-llama3-8b-tenant-a
+  namespace: tenant-finops-prod
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: vllm-tenant-a
+  template:
+    metadata:
+      labels:
+        app: vllm-tenant-a
+    spec:
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.11.0
+          args:
+            - "--model=/models/llama-3.1-8b-instruct-fp8"
+            - "--gpu-memory-utilization=0.90"
+            - "--max-model-len=32768"
+            - "--enable-prefix-caching"
+          resources:
+            claims:
+              - name: isolated-mig
+            requests:
+              cpu: "4"
+              memory: "24Gi"
+            limits:
+              memory: "32Gi"
+      resourceClaims:
+        - name: isolated-mig
+          source:
+            resourceClaimTemplateName: vllm-tenant-mig-3g40gb
+\`\`\`
+
+### 2. TypeScript CI & Admission Policy Gate: Preventing Unsafe Sharing and VRAM Misconfigurations
+
+In production multi-tenant clusters, two misconfigurations frequently break DRA rollouts: (1) teams sneaking legacy \`nvidia.com/gpu\` time-sliced requests into regulated namespaces, and (2) developers launching \`vLLM\` with \`--max-model-len\` or \`--gpu-memory-utilization\` flags that exceed the selected MIG slice's physical HBM budget.
+
+The TypeScript policy validator below runs in CI/GitOps pipelines (or as a validating admission service) to enforce strict isolation and VRAM safety before deployment:
+
+\`\`\`typescript
+// src/lib/infra/dra-mig-policy-gate.ts
+
+export interface MigProfileSpec {
+  profile: string;
+  vramGiB: number;
+  smSlices: number;
+}
+
+export const HOPPER_H100_MIG_CATALOG: Record<string, MigProfileSpec> = {
+  "1g.10gb": { profile: "1g.10gb", vramGiB: 10, smSlices: 1 },
+  "1g.20gb": { profile: "1g.20gb", vramGiB: 20, smSlices: 1 },
+  "2g.20gb": { profile: "2g.20gb", vramGiB: 20, smSlices: 2 },
+  "3g.40gb": { profile: "3g.40gb", vramGiB: 40, smSlices: 3 },
+  "4g.40gb": { profile: "4g.40gb", vramGiB: 40, smSlices: 4 },
+  "7g.80gb": { profile: "7g.80gb", vramGiB: 80, smSlices: 7 },
+};
+
+export interface DraWorkloadAuditInput {
+  namespace: string;
+  isRegulatedTenant: boolean;
+  usesLegacyDevicePlugin: boolean;
+  deviceClassName: string;
+  requestedMigProfile?: string;
+  modelWeightsGiB: number;
+  vllmGpuMemoryUtilization: number;
+  estimatedKvCacheHeadroomGiB: number;
+}
+
+export interface PolicyViolation {
+  code:
+    | "LEGACY_DEVICE_PLUGIN_FORBIDDEN"
+    | "TIME_SLICING_FORBIDDEN_FOR_TENANT"
+    | "UNKNOWN_MIG_PROFILE"
+    | "VRAM_BUDGET_EXCEEDS_MIG_SLICE";
+  message: string;
+}
+
+export interface DraAuditResult {
+  approved: boolean;
+  effectiveVramBudgetGiB: number;
+  violations: PolicyViolation[];
+}
+
+/**
+ * Validates that Kubernetes workload manifests use DRA (resource.k8s.io/v1)
+ * hardware-isolated MIG partitions and fit safely inside slice HBM limits.
+ */
+export function auditDraMigWorkload(
+  input: DraWorkloadAuditInput
+): DraAuditResult {
+  const violations: PolicyViolation[] = [];
+
+  if (input.usesLegacyDevicePlugin) {
+    violations.push({
+      code: "LEGACY_DEVICE_PLUGIN_FORBIDDEN",
+      message: \`Namespace '\${input.namespace}' cannot request legacy nvidia.com/gpu integer limits; migrate to resource.k8s.io/v1 ResourceClaimTemplate.\`,
+    });
+  }
+
+  if (input.isRegulatedTenant && input.deviceClassName !== "mig.nvidia.com") {
+    violations.push({
+      code: "TIME_SLICING_FORBIDDEN_FOR_TENANT",
+      message: \`Regulated tenant namespace '\${input.namespace}' requires hardware-isolated 'mig.nvidia.com' DeviceClass (got '\${input.deviceClassName}').\`,
+    });
+  }
+
+  const profileSpec = input.requestedMigProfile
+    ? HOPPER_H100_MIG_CATALOG[input.requestedMigProfile]
+    : undefined;
+
+  if (!profileSpec) {
+    violations.push({
+      code: "UNKNOWN_MIG_PROFILE",
+      message: \`Unsupported or missing MIG profile '\${input.requestedMigProfile ?? "none"}'.\`,
+    });
+    return {
+      approved: false,
+      effectiveVramBudgetGiB: 0,
+      violations,
+    };
+  }
+
+  const usableSliceVramGiB =
+    profileSpec.vramGiB * input.vllmGpuMemoryUtilization;
+  const requiredVramGiB =
+    input.modelWeightsGiB + input.estimatedKvCacheHeadroomGiB;
+
+  // Enforce a 1.5 GiB CUDA context & PyTorch activation safety margin
+  const safetyMarginGiB = 1.5;
+  if (requiredVramGiB + safetyMarginGiB > usableSliceVramGiB) {
+    violations.push({
+      code: "VRAM_BUDGET_EXCEEDS_MIG_SLICE",
+      message: \`Required VRAM (\${requiredVramGiB.toFixed(1)} GiB + \${safetyMarginGiB} GiB CUDA margin) exceeds usable budget (\${usableSliceVramGiB.toFixed(1)} GiB) of MIG profile '\${profileSpec.profile}'.\`,
+    });
+  }
+
+  return {
+    approved: violations.length === 0,
+    effectiveVramBudgetGiB: Number(usableSliceVramGiB.toFixed(2)),
+    violations,
+  };
+}
+\`\`\`
+
+This simple deterministic check prevents the most common Day-2 failure mode in multi-tenant MIG deployments: launching a 16GB FP8 model plus 24GB KV-cache reservation onto a \`3g.40gb\` slice at \`--gpu-memory-utilization=0.90\` (which only yields \`36 GiB\` usable HBM after reserving OS/CUDA overhead), catching the OOM in CI instead of a crash-looping production pod.
+
+---
+
+## Enterprise Architecture Comparison: Kubernetes GPU Sharing & Isolation Models
+
+| Architecture Model | Hardware Memory & Fault Isolation | Cluster GPU Utilization | Zero-Drain Elastic Re-Partitioning | Multi-Tenant Compliance (SOC2 / HIPAA) | Primary Production Trade-Off |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Legacy Device Plugin (\`nvidia.com/gpu: 1\`)** | **Yes** (whole GPU) | **Low (20–35%)** on SLMs | **N/A** (whole card) | **Yes** (expensive) | Severe stranded HBM & idle SMs |
+| **GPU Time-Slicing / MPS** | **No** (shared HBM & fault domain) | High (70–85%) | Yes (software) | **No** (noisy-neighbor & OOM risk) | \`p99\` TTFT jitter & cross-pod crashes |
+| **Static MIG Node Pools** | **Yes** (silicon-isolated) | Medium (50–70%) | **No** (manual drains & labels) | **Yes** | Stranded fragmented capacity |
+| **Kubernetes DRA (\`resource.k8s.io/v1\`) + Partitionable MIG** | **Yes** (isolated SMs, L2, HBM) | **High (75–90%)** | **Yes** (scheduler \`sharedCounters\`) | **Yes** (hardware-enforced) | Requires K8s v1.34+ & \`dra-driver-nvidia-gpu\` |
+
+---
+
+## Strategic Next Steps: Hardening Your Sovereign GPU Platform
+
+If your organization is paying for idle 80GB/141GB GPUs—or absorbing \`p99\` tail-latency instability from time-sliced multi-tenant workloads—migrating to **Kubernetes DRA (\`resource.k8s.io/v1\`) with partitionable NVIDIA MIG** immediately recovers stranded GPU capacity while tightening tenant security boundaries.
+
+At **VISTAR**, our **Sovereign Cloud Cell** designs and deploys production GPU platforms inside your private AWS EKS, GCP GKE, Azure AKS, or bare-metal OpenShift/Kubernetes clusters—combining **\`dra-driver-nvidia-gpu\`**, **partitionable MIG profiles**, **Gateway API Inference Extension (\`llm-d\`) prefix routing**, and **KEDA queue-depth autoscaling**.
+
+### How We Partner with Enterprise Engineering Leaders:
+
+1. **The 2-Week Sovereign GPU Utilization & Isolation Audit:**
+   - We profile your current GPU fleet (\`DCGM\` memory/SM saturation, \`vLLM\` KV-cache pressure, and tenant burst profiles), quantify stranded HBM waste, and map every workload to optimal MIG geometries (\`1g.10gb\`, \`2g.20gb\`, \`3g.40gb\`, \`7g.80gb\`).
+   - We deliver a validated Kubernetes \`resource.k8s.io/v1\` \`ResourceClaimTemplate\` blueprint and TCO recovery forecast.
+
+2. **The 6-Week DRA + Partitionable MIG Production Rollout:**
+   - We upgrade or configure your GPU node pools with \`dra-driver-nvidia-gpu\`, CDI runtime hooks, CI/admission VRAM policy gates, and automated Prometheus/Grafana per-slice telemetry.
+   - You retain **100% private Terraform, Helm, and GitOps IP ownership with zero third-party GPU orchestration SaaS lock-in**.
+
+Ready to eliminate GPU waste and enforce hardware-isolated multi-tenancy on your sovereign Kubernetes clusters? [Schedule an architectural consultation with our principal engineering team](/contact) or explore our [sovereign cloud and autonomous systems solutions](/solutions).`,
+    faq: [
+      {
+        question:
+          "How does Kubernetes Dynamic Resource Allocation (DRA) improve on legacy nvidia.com/gpu device plugins?",
+        answer:
+          "Legacy Kubernetes device plugins only expose indivisible integer GPU counts and rely on brittle node labels. Kubernetes DRA (resource.k8s.io/v1, GA in v1.34+) introduces DeviceClass, ResourceSlice, and ResourceClaimTemplate objects with CEL attribute filtering and Container Device Interface (CDI) injection, enabling exact hardware selection and partitionable MIG allocation.",
+      },
+      {
+        question:
+          "Why shouldn't enterprises use Kubernetes GPU time-slicing or MPS for multi-tenant AI inference?",
+        answer:
+          "GPU time-slicing and NVIDIA MPS share the same physical memory controller, L2 cache, and CUDA fault domain across co-located pods. One tenant's prompt length spike or CUDA error can exhaust shared VRAM, degrade p99 Time-to-First-Token for neighboring tenants, or crash co-located workloads—failing strict enterprise multi-tenancy requirements.",
+      },
+      {
+        question:
+          "What are partitionable MIG devices and sharedCounters in Kubernetes DRA?",
+        answer:
+          "Partitionable MIG allows dra-driver-nvidia-gpu to advertise both full physical GPUs (such as 7g.80gb) and smaller hardware-isolated MIG slices (such as 1g.10gb or 3g.40gb) in the same node ResourceSlice. Using sharedCounters, kube-scheduler enforces mutual exclusivity so slices and full-card jobs coexist elastically without manual node drains.",
+      },
+      {
+        question:
+          "Which Kubernetes and NVIDIA GPU versions are required for DRA with partitionable MIG?",
+        answer:
+          "Core DRA APIs (resource.k8s.io/v1) reached General Availability in Kubernetes v1.34 (and are locked enabled in v1.35+), paired with containerd or CRI-O supporting Container Device Interface (CDI). Hardware MIG partitioning requires MIG-capable NVIDIA architectures such as Ampere (A100), Hopper (H100/H200), or Blackwell with dra-driver-nvidia-gpu.",
+      },
+      {
+        question:
+          "How does VISTAR help enterprises migrate from static GPU pools or time-slicing to Kubernetes DRA?",
+        answer:
+          "VISTAR runs 2-week GPU utilization audits and 6-week production rollouts covering dra-driver-nvidia-gpu deployment, ResourceClaimTemplate GitOps manifests, CI VRAM policy gates for vLLM, and KEDA/Gateway API Inference Extension integration—delivered with full client repository ownership.",
+      },
+    ],
+  },
+  {
     slug: "deterministic-trajectory-evaluation-cicd-replay-harness-ai-agents",
     title:
       "Deterministic Trajectory Evaluation for AI Agents in CI/CD: OpenTelemetry GenAI Spans, Record-Replay Cassettes, and Zero-Flake Regression Gates",
